@@ -1,26 +1,31 @@
 ---
-description: ローカル DB の同期 (db migrate → AI 分類 → embed → build → push) を一気通貫で実行
+description: いいね同期を一気通貫で実行 (S3 取得 → JSON 整形 → db migrate → AI 分類 → 記事要約 → embed → build → push)
 ---
 
-# /sync-likes — ローカル同期タスク
+# /sync-likes — いいね同期タスク
 
-next-x-likes の「GitHub Actions の定時バッチでは実行されない、ローカル必須の処理」を
+next-x-likes の新しいいいねを S3 から取り込み、検索・カテゴリ閲覧に出るところまで
 一括で流して本番 Vercel デプロイまで持っていく。
 
-ユーザーから「いいね同期して」「ローカル同期」と呼ばれることもある。
-この skill が起動したら、ユーザーに確認を取らずに最後まで走り切る (途中で
-止まるのは AI 分類が 100 件超えのときの提案だけ)。
+以前は S3 取得〜JSON 整形を GitHub Actions の定時バッチでやっていたが、2026-12 から
+**すべてローカルで実行**する運用に変えた (Actions の schedule は停止済み)。
+Claude アプリの予約タスクが **毎朝 4 時** にこの skill を起動する。
+ユーザーから「いいね同期して」「ローカル同期」と手動で呼ばれることもある。
+
+この skill が起動したら、ユーザーに確認を取らずに最後まで走り切る。
+予約タスクからの起動は無人なので、**途中でユーザーに質問・提案して止まらない**。
 
 ## 前提
 
-- 作業ディレクトリはリポジトリルート (worktree でも OK)
-- main にいる必要はない (skill 内で切り替える)
-- worktree から実行する場合、親階層 (main repo root) の `.eslintrc.json` が
-  ビルド時に lint をスキップさせる罠あり (step 6 で退避)。main repo root は PC ごとに
-  異なるのでハードコードせず `MAIN_ROOT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")`
-  で求める (現 PC では `/Users/dwk/dev/next-x-likes`)
+- 作業ディレクトリは main repo root (`MAIN_ROOT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")`、
+  現 PC では `/Users/dwk/dev/next-x-likes`) が基本。予約タスクはここで動く
+- S3 認証 (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` / `AWS_BUCKET_NAME`) は
+  `$MAIN_ROOT/.env` にある (gitignore 済み、git 追跡外)。worktree には `.env` が無いので、
+  worktree から実行する場合は `DOTENV_CONFIG_PATH="$MAIN_ROOT/.env"` を付けて `json:dl` を流す
 - worktree では `main` が main repo root 側で checkout 済みのため `git checkout main` は失敗する。
-  step 1 / step 7 の worktree 用手順を使う
+  step 1 / step 9 の worktree 用手順を使う
+- worktree から実行する場合、親階層 (main repo root) の `.eslintrc.json` が
+  ビルド時に lint をスキップさせる罠あり (step 8 で退避)
 - 依存 (`node_modules`) が無ければ先に `pnpm install`。embedding モデル
   (Xenova/multilingual-e5-small) は初回 `pnpm ai:embed` 時に `~/.cache/huggingface` へ自動 DL される
 
@@ -36,7 +41,27 @@ git checkout main && git pull --ff-only origin main
 git fetch origin main && git merge --ff-only origin/main
 ```
 
-### 2. 現状確認 (最初にユーザーに 1 行報告)
+pull が失敗したら (ローカルに未 push の commit がある等) 無理に解決せず、状況を報告して終了する。
+
+### 2. S3 → JSON (旧 GitHub Actions の処理)
+
+順番に流す。どれかが失敗したらそこで止めて報告する (後続は前段の出力に依存する)。
+
+```bash
+pnpm json:dl                   # S3 から新 likes を pull (worktree なら DOTENV_CONFIG_PATH を付ける)
+pnpm json:conv                 # 日別 JSON に整形
+pnpm json:remove-duplicates
+pnpm json:fetch-tweet          # X CDN syndication API で本文・メディアを enrich
+pnpm json:build-index          # tweet-index.json
+pnpm json:build-activity       # 直近 7 日のアクティビティグラフ用
+```
+
+- `json:dl` は取り込み済みの S3 オブジェクトを **S3 から削除する** (取り消せない)。
+  テスト目的で走らせない。実行したら step 9 で必ず commit + push まで持っていく
+  (取り込んだ raw JSON と `src/scripts/last-sync.txt` がローカルにしか無い状態を残さない)
+- 新しい S3 ファイルが 0 件でも、後続 (未分類の残りなど) があり得るので step 3 以降は続ける
+
+### 3. 現状確認 (最初に 1 行報告)
 
 ```bash
 sqlite3 data/likes.db "SELECT
@@ -48,23 +73,25 @@ FROM likes;"
 
 報告フォーマット例: `現状 total=12091 unclassified=13 no_embedding=13 — 同期開始します`
 
-### 3. JSON → SQLite (idempotent upsert)
+### 4. JSON → SQLite (idempotent upsert)
 
 ```bash
 pnpm db:migrate
 ```
 
-直後に step 2 のクエリを再実行して、増えた unclassified / no_embedding を把握する。
+直後に step 3 のクエリを再実行して、増えた unclassified / no_embedding を把握する。
 
-### 4. AI 分類 (新規 unclassified > 0 のときのみ)
+### 5. AI 分類 (unclassified > 0 のときのみ)
 
-- **50 件以下**: `Agent` ツールで `subagent_type: like-classifier` を起動 (model 指定不要、agent 側で `sonnet` 固定)。
-  prompt は `.claude/agents/like-classifier.md` の SUBAGENT PROMPT セクション (または「N 件処理して DB に書き戻して」の一文) でよい。
-  サブエージェントが完了したら DB を再確認、残件があれば次バッチを起動。
-- **100 件超**: ユーザーに `/loop next-x-likes Phase 2 一括分類タスク` の起動を提案して、
-  この skill の残ステップ (5 以降) は **一旦止める**。分類が終わってから再度 `/sync-likes` を打ってもらう。
+- `Agent` ツールで `subagent_type: like-classifier` を起動 (model 指定不要、agent 側で `sonnet` 固定)。
+  1 回 50 件。prompt は `.claude/agents/like-classifier.md` の SUBAGENT PROMPT セクション
+  (または「N 件処理して DB に書き戻して」の一文) でよい。
+- サブエージェントが完了したら DB を再確認し、残件があれば次バッチを **順番に** 起動する
+  (並列にしない。同じ未処理行を取り合う)。
+- 1 回の実行で回すのは **最大 10 バッチ (500 件)** まで。それでも残る分は次回の実行に回して先へ進む
+  (未分類でも検索には出るので、build / push を止めない)。
 
-### 4.5. X 記事 (Articles) の本文取得 + 要約 (新しい記事ツイートがあるときのみ)
+### 6. X 記事 (Articles) の本文取得 + 要約 (新しい記事ツイートがあるときのみ)
 
 ```bash
 pnpm db:fetch-articles
@@ -77,15 +104,14 @@ sqlite3 data/likes.db "SELECT COUNT(*) FROM articles WHERE status='ok' AND summa
   30 件を超える場合は shard を分けて並列起動してよい
 - サイトに出すのはタイトル / 冒頭プレビュー / 要約のみ。**本文 (body_text) はサイトに出さない** (著作権)
 
-### 5. 未 embedding 行に embedding 付与 (no_embedding > 0 のときのみ)
+### 7. embedding + 庭 stats
 
 ```bash
-pnpm ai:embed
+pnpm ai:embed            # no_embedding > 0 のときのみ。multilingual-e5-small で 384 次元
+pnpm json:build-garden   # トップ「讚の庭」用 public/garden-stats.json (分類後の DB で花色比率を集計)
 ```
 
-multilingual-e5-small で 384 次元を生成、SQLite に書き戻す。CPU で数十秒〜分単位。
-
-### 6. 検索アセット再生成 + 静的ビルド
+### 8. 検索アセット再生成 + 静的ビルド
 
 親 eslintrc の衝突を回避してビルド。**ビルドが失敗しても eslintrc は必ず戻す**:
 
@@ -99,24 +125,33 @@ BUILD_EXIT=$?
 [ $BUILD_EXIT -ne 0 ] && echo "BUILD FAILED" && exit $BUILD_EXIT
 ```
 
-- `pnpm build` 先頭の `build-search-assets.ts` で `public/data/*.gz` 5 個 (search-index / likes-meta / embeddings / embeddings-meta / articles) が再生成される
-- lint エラーが出たら Vercel でも同じく落ちるので、ここで必ず修正してから先に進む
+- `pnpm build` 先頭の `build-search-assets.ts` で `public/data/*.gz` 5 個 (search-index / likes-meta / embeddings / embeddings-meta / articles) が再生成される (gitignore 対象、Vercel の prebuild でも作られる)
 - 390 ページ前後の static 生成が出れば成功 (内訳: `/archive/[page]` 370 + カテゴリ 11 + その他)
+- **ビルドが失敗した場合**: 原因がデータ由来ならそのまま報告。コード由来 (lint エラー等) なら
+  無人実行では直さず、step 9 の commit + push だけは行う (データの取り込みを失わないため。
+  Vercel 側のビルドも同じ理由で落ちるので、報告に必ず書く)
 
-### 7. data/likes.db をコミット + push (差分があれば)
+### 9. データ差分をコミット + push
+
+対象はパイプラインが書き換えるファイルだけ。`git add .` は使わない
+(main repo root には他作業の未コミット変更が残っていることがある)。
 
 ```bash
-git status data/likes.db
+git add src/assets/data/x/likes src/content src/scripts/last-sync.txt \
+  public/activity-data.json public/garden-stats.json data/likes.db
+git diff --staged --quiet && echo "NO CHANGES"
 ```
 
-差分があれば:
+差分があれば 1 コミットにまとめる:
 
 ```bash
-git add data/likes.db
-git commit -m "🔧 chore: ローカル DB 同期 (+N 件、分類 + embedding)"
+git commit -m "🔧 chore: いいね同期 (+N 件、分類 + embedding)"
 git push origin main          # main repo root の場合
 git push origin HEAD:main     # worktree の場合
 ```
+
+- push が non-fast-forward で弾かれたら `git pull --rebase origin main` → 再 push を 1 回だけ試す。
+  それでもダメなら報告して終了 (force-push しない)
 
 **コミット時の罠**:
 
@@ -126,9 +161,9 @@ git push origin HEAD:main     # worktree の場合
   gitmoji shortcode と誤認する。例: `pnpm db:migrate` → `pnpm db migrate` のように
   コロンを抜くか言い換える
 
-### 8. 完了報告
+### 10. 完了報告
 
-Vercel デプロイは数分かかる。ユーザーには **「あとは Vercel 待ち」** と伝えて終わる。
+Vercel デプロイは数分かかる。報告は **「あとは Vercel 待ち」** で終わる。
 即確認したい場合のみ (省略可):
 
 ```bash
@@ -138,19 +173,22 @@ curl -sL "https://z.xiemen.me/data/likes-meta.json.gz" | gunzip | \
 
 ## 最終報告フォーマット (6-10 行)
 
+- S3 取得: 新規 N ファイル
 - 現状 → 同期後の総件数差分 (+N 件)
 - 分類処理: N 件 → 残未分類 N 件
 - 記事: 本文取得 N 件 / 要約 N 件 (新規があった場合のみ)
 - embedding 付与: N 件 → 残未 embedding N 件
-- public/data/*.gz 再生成 (5 個)
-- コミット hash (短形式) と push 完了
+- ビルド成否
+- コミット hash (短形式) と push 完了 (差分なしならその旨)
 - Vercel デプロイ待ち
 
 ## してはいけないこと
 
+- `json:dl` をテスト目的で流す / 流した後に commit + push せず終わる (S3 側は削除済みでデータを失う)
 - 親 worktree の eslintrc を戻し忘れる (他作業に影響)
+- `git add .` で無関係な未コミット変更を巻き込む
 - gitmoji 許可リスト外を使った commit を試行する
 - commit body に `xxx:yyy` を書いて gitlint で弾かれる
-- ユーザーが明示要求していない force-push
-- 100 件超の未分類を 1 バッチで分類しようとする (タイムアウト / コンテキスト圧迫)
+- force-push
+- AI 分類サブエージェントを並列に起動する / 1 回の実行で 10 バッチを超えて回す
 - AI 分類サブエージェントが投げたツイート個別の内容をユーザー向けにエコーする (コンテキスト汚染)

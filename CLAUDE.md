@@ -17,7 +17,7 @@ pnpm build        # Build production application
 pnpm start        # Run production server
 pnpm lint         # Run Next.js linter
 
-# JSON pipeline (GitHub Actions の定時バッチで実行する step)
+# JSON pipeline (/sync-likes が毎朝ローカルで実行する step)
 pnpm json:dl                    # Sync new likes from AWS S3
 pnpm json:conv                  # Process raw data into daily collections
 pnpm json:fetch-tweet           # Enrich with full tweet data from X CDN (react-tweet/api を使用)
@@ -56,17 +56,17 @@ pnpm commit       # Create standardized commit with gitmoji
 
 ### Data Flow Pipeline
 1. **Collection**: IFTTT webhook saves liked tweets to S3
-2. **Sync** (GitHub Actions): `sync-x-likes.ts` downloads new files from S3 to
+2. **Sync** (local, 毎朝 4 時 /sync-likes): `sync-x-likes.ts` downloads new files from S3 to
    `src/assets/data/x/likes/`
-3. **Process** (GitHub Actions): `likes-processor.ts` organizes by date and extracts
+3. **Process** (local): `likes-processor.ts` organizes by date and extracts
    tweet IDs into `src/content/likes/YYYY/MM/DD.json`
-4. **Enrich** (GitHub Actions): `insert-tweet-to-json.ts` fetches full tweet content
+4. **Enrich** (local): `insert-tweet-to-json.ts` fetches full tweet content
    via X CDN syndication API
-5. **Migrate** (local, manual): `migrate-json-to-sqlite.ts` upserts the JSON daily files
+5. **Migrate** (local): `migrate-json-to-sqlite.ts` upserts the JSON daily files
    into `data/likes.db` (tweet_id 主キー、idempotent)
-6. **Embed** (local, manual): `embed-likes.ts` で未 embedding 行に
+6. **Embed** (local): `embed-likes.ts` で未 embedding 行に
    multilingual-e5-small (384 dim) を付与
-7. **Classify** (local, manual + subagent): `ai:next-batch` で 50 件取り出してサブ
+7. **Classify** (local, subagent): `ai:next-batch` で 50 件取り出してサブ
    エージェントが parent_category / sub_tags / summary_ja を付与、`ai:upsert-result`
    で書き戻し
 8. **Build** (Vercel): prebuild が SQLite から `public/data/*.gz` を生成、Next.js が
@@ -135,63 +135,41 @@ pnpm dlx shadcn@latest add [component-name]
 
 ## Data Sync Process
 
-データフローは 2 段階に分割している:
+**2026-12 からすべてローカルで実行する運用** (旧 GitHub Actions の定時バッチは schedule 停止済み。
+`.github/workflows/process-json.yml` は非常用に `workflow_dispatch` の手動実行だけ残している)。
 
-### Stage 1: GitHub Actions (定時バッチ、毎日 20:17 UTC)
+### 毎朝 4 時の自動実行
 
-`.github/workflows/process-json.yml` で実行される。S3 → JSON → repo commit までを完結。
-SQLite (data/likes.db) には触らない。
+Claude デスクトップアプリの予約タスク (タスク ID `daily-sync-likes`、
+`~/.claude/scheduled-tasks/daily-sync-likes/SKILL.md`) が毎朝 4:00 に main repo root
+(`/Users/dwk/dev/next-x-likes`) で **`/sync-likes`** を実行する。
+
+- アプリが起動していて Mac が起きていないと動かない。4 時に閉じていた / 寝ていた場合は、
+  次にアプリを開いた時点で 1 回実行される
+- 手動で流したいときは Claude に **「いいね同期して」** / **「ローカル同期」** と頼むか `/sync-likes`
+- S3 認証は main repo root の `.env` (gitignore 済み) から読む
+
+### /sync-likes がやること (手順の正本は `.claude/commands/sync-likes.md`)
 
 ```
-pnpm json:dl              # S3 から新 likes を pull
-pnpm json:conv            # 日別 JSON に整形
+git pull --ff-only origin main
+pnpm json:dl                 # S3 から新 likes を pull (取り込み済みの S3 オブジェクトは削除される)
+pnpm json:conv               # 日別 JSON に整形
 pnpm json:remove-duplicates
-pnpm json:fetch-tweet     # X CDN syndication API で本文・メディアを enrich
-pnpm json:build-index     # tweet-index.json (他の json: スクリプトが依存)
-pnpm json:build-activity  # 直近 7 日のアクティビティグラフ用
-# → 変更があれば 🤖 chore: 自動処理によるJSONデータ更新 で commit & push
-```
-
-### Stage 2: ローカルで手動 (溜まったら気づいた時)
-
-新ツイートを **検索・カテゴリ閲覧で見えるようにする** ためには、ローカルで以下を流す。
-ユーザーは Claude に **「いいね同期して」** または **「ローカル同期」** と一言で依頼する。
-Claude は以下を順に実行する (全自動でよい、確認は最初の残件数報告のみ)。
-
-```bash
-# 0. main 切替 + pull (GH Actions の自動 commit を取り込む)
-git checkout main && git pull --ff-only origin main
-
-# 1. 現状確認 (この数字をユーザーに最初に共有する)
-sqlite3 data/likes.db "SELECT
-  COUNT(*) AS total,
-  SUM(CASE WHEN parent_category IS NULL AND manual_override=0 AND private=0 AND notfound=0 THEN 1 ELSE 0 END) AS unclassified,
-  SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END) AS no_embedding
-FROM likes;"
-
-# 2. JSON → SQLite 取り込み (idempotent)
-pnpm db:migrate
-
-# 3. AI 分類 (未分類があれば like-classifier サブエージェントで処理)
-#    - 件数が 50 件以下なら 1 バッチで実行
-#    - 100 件超は /loop next-x-likes の Phase 2 一括分類タスク を提案
-
-# 4. 未 embedding 行に embedding 付与
+pnpm json:fetch-tweet        # X CDN syndication API で本文・メディアを enrich
+pnpm json:build-index        # tweet-index.json
+pnpm json:build-activity     # 直近 7 日のアクティビティグラフ用
+pnpm db:migrate              # JSON → SQLite (idempotent upsert)
+# AI 分類: like-classifier サブエージェントを 50 件ずつ順番に (1 回最大 10 バッチ)
+pnpm db:fetch-articles       # + article-summarizer で記事要約
 pnpm ai:embed
-
-# 5. 検索アセット再生成 (prebuild で public/data/*.gz 更新)
-pnpm build
-
-# 6. data/likes.db の差分をコミット + push
-git add data/likes.db
-git commit -m "🔧 chore: ローカル DB 同期 (+N 件)"
-git push origin main
-
-# 7. ★必須: 本番 CDN への反映を確認
-curl -sL "https://z.xiemen.me/data/likes-meta.json.gz" | gunzip | \
-  python3 -c "import json,sys; d=json.load(sys.stdin); \
-  print('latest:', max(m['l'] for m in d), 'total:', len(d))"
+pnpm json:build-garden
+pnpm build                   # prebuild で public/data/*.gz 再生成
+# JSON / last-sync.txt / activity / garden / data/likes.db を 1 コミットで push
 ```
+
+**`json:dl` は取り込み済みの S3 オブジェクトを削除する** (取り消せない)。テストで流さない。
+流したら必ず commit + push まで持っていく。
 
 **gitlint の罠**: コミットメッセージ本文に `pnpm db:migrate` などの `xxx:yyy` 形式を
 書くと commitlint-config-gitmoji が `:migrate:` を gitmoji shortcode と誤認して
@@ -205,9 +183,8 @@ lint がスキップされることがある。Vercel と同条件で lint を�
 
 ### 取り扱い注意
 
-- **AI 分類は自動化されていない**: GitHub Actions では parent_category / sub_tags /
-  summary_ja は付与されない。`pnpm ai:next-batch` を 50 件ずつサブエージェントで
-  classification する手動運用。
+- **AI 分類は Claude のサブエージェント頼み**: parent_category / sub_tags / summary_ja は
+  `/sync-likes` 内で like-classifier が付与する。スクリプト単体 (pnpm) では付かない。
 - **未分類でも検索には出る**: `build-search-assets.ts` のクエリは
   `WHERE private = 0 AND notfound = 0` のみで AI 分類を必須としない。MiniSearch FTS
   には乗るが、カテゴリバッジ / 要約 / ★スコアは表示されない (graceful degrade)。
@@ -217,7 +194,7 @@ lint がスキップされることがある。Vercel と同条件で lint を�
 ## Environment Variables
 
 Required for data sync operations:
-- AWS credentials for S3 access (see sync-x-likes.ts)
+- AWS credentials for S3 access (see sync-x-likes.ts)。main repo root の `.env` に置く
   - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_BUCKET_NAME`
 - X/Twitter API は使用せず、X CDN syndication API (`react-tweet/api` の `fetchTweet`)
   を経由するため認証不要。

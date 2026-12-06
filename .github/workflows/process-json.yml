@@ -1,8 +1,9 @@
 name: Process JSON from S3
 
+# 2026-12: 定時実行は停止。毎朝 4 時に Claude アプリの予約タスクが
+# ローカルで /sync-likes を流す運用に移行した (CLAUDE.md「Data Sync Process」参照)。
+# 非常用に手動実行 (workflow_dispatch) だけ残している。
 on:
-  schedule:
-    - cron: '17 20 * * *'
   workflow_dispatch:
 
 jobs:
